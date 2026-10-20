@@ -1,8 +1,5 @@
 import { z } from "zod/v3";
-import { GoogleGenAI } from "@google/genai";
 import { zodToJsonSchema } from "zod-to-json-schema";
-
-const ai = new GoogleGenAI({apiKey: process.env.GEMINI_API_KEY!});
 
 const outputSchema = z.object({
     score: z.number().int().min(0).max(10).describe("Overall score out of 10"),
@@ -93,24 +90,102 @@ export function hasSufficientInterviewData(
     );
 }
 
-export async function calculateResult(messages: {type: "Assistant" | "User", message: string, createdAt: Date}[]) {
-    const response = await ai.models.generateContent({
-        model: "gemini-2.5-flash",
-        contents: RESULT_PROMPT.replace(`{{USER_TRANSCRIPT}}`, JSON.stringify(messages)),
-        config: {
-    responseMimeType: "application/json",
-responseSchema: zodToJsonSchema(outputSchema as any) ,
-},
-    });
-    console.log(response.text!);
-    const parsed = outputSchema.parse(JSON.parse(response.text!));
+export function buildEvaluationPrompt(messages: {type: "Assistant" | "User", message: string, createdAt: Date}[]) {
+    // Function replacer: transcript text may contain "$&"-style sequences that
+    // String.replace would otherwise interpret.
+    return RESULT_PROMPT.replace(`{{USER_TRANSCRIPT}}`, () => JSON.stringify(messages));
+}
+
+// ---- OpenAI evaluation (Responses API, structured output)
+
+export const OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses";
+// Override with OPENAI_EVAL_MODEL. Chosen from OpenAI's models page as the
+// "balance intelligence and cost" option; the transcript is only a few thousand tokens.
+export const DEFAULT_EVAL_MODEL = "gpt-6.1-sol";
+const MAX_OUTPUT_TOKENS = 8000;
+
+// The same contract as before (outputSchema), expressed as a strict JSON schema.
+// outputSchema stays the authority: every response is re-validated against it.
+export const EVALUATION_JSON_SCHEMA = (() => {
+    const { $schema, ...schema } = zodToJsonSchema(outputSchema as any, { target: "openAi" }) as Record<string, unknown>;
+    return schema;
+})();
+
+// Carries only a category and, for HTTP failures, the status number: never provider
+// text, response content, request content or credentials, because transcripts and
+// evaluation output must not reach logs or clients.
+export type EvaluationFailureKind = "not_configured" | "network" | "timeout" | "provider" | "refusal" | "incomplete" | "malformed";
+export class EvaluationError extends Error {
+    constructor(public kind: EvaluationFailureKind, public providerStatus?: number) {
+        super(`OpenAI evaluation failed: ${kind}${providerStatus ? ` (${providerStatus})` : ""}`);
+    }
+}
+
+type Deps = { fetchImpl?: typeof fetch; apiKey?: string; model?: string };
+
+// Turns a Responses API payload into a validated evaluation, or throws EvaluationError.
+export function parseEvaluationResponse(data: any) {
+    if (data?.status === "incomplete") throw new EvaluationError("incomplete");
+    if (data?.status && data.status !== "completed") throw new EvaluationError("provider");
+
+    const parts: any[] = Array.isArray(data?.output)
+        ? data.output.filter((item: any) => item?.type === "message").flatMap((item: any) => (Array.isArray(item.content) ? item.content : []))
+        : [];
+    if (parts.some((p) => p?.type === "refusal")) throw new EvaluationError("refusal");
+    const text = parts.filter((p) => p?.type === "output_text" && typeof p.text === "string").map((p) => p.text).join("");
+    if (!text) throw new EvaluationError("malformed");
+
+    let json: unknown;
+    try {
+        json = JSON.parse(text);
+    } catch {
+        throw new EvaluationError("malformed"); // the parse error message can quote the model output
+    }
+    const parsed = outputSchema.safeParse(json);
+    if (!parsed.success) throw new EvaluationError("malformed"); // zod issues can quote values
 
     // Keep the { score, feedback } wire contract unchanged — index.ts and the DB's
     // existing `feedback` column don't change; everything beyond score is JSON-encoded
     // into that single string field so no schema migration is needed.
-    const { score, ...structuredFeedback } = parsed;
-    return {
-        score,
-        feedback: JSON.stringify(structuredFeedback),
-    };
+    const { score, ...structuredFeedback } = parsed.data;
+    return { score, feedback: JSON.stringify(structuredFeedback) };
+}
+
+export async function calculateResult(
+    messages: {type: "Assistant" | "User", message: string, createdAt: Date}[],
+    signal?: AbortSignal,
+    deps: Deps = {},
+) {
+    const apiKey = deps.apiKey ?? process.env.OPENAI_KEY;
+    if (!apiKey) throw new EvaluationError("not_configured");
+
+    let response: Response;
+    try {
+        response = await (deps.fetchImpl ?? fetch)(OPENAI_RESPONSES_URL, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+            body: JSON.stringify({
+                model: deps.model ?? process.env.OPENAI_EVAL_MODEL ?? DEFAULT_EVAL_MODEL,
+                input: buildEvaluationPrompt(messages),
+                // Explicit: don't ask OpenAI to keep this response as application state.
+                store: false,
+                max_output_tokens: MAX_OUTPUT_TOKENS,
+                text: { format: { type: "json_schema", name: "interview_evaluation", strict: true, schema: EVALUATION_JSON_SCHEMA } },
+            }),
+            signal,
+        });
+    } catch (err) {
+        const aborted = signal?.aborted || (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError"));
+        throw new EvaluationError(aborted ? "timeout" : "network");
+    }
+    if (!response.ok) throw new EvaluationError("provider", response.status);
+
+    let data: unknown;
+    try {
+        data = await response.json();
+    } catch (err) {
+        const aborted = signal?.aborted || (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError"));
+        throw new EvaluationError(aborted ? "timeout" : "malformed");
+    }
+    return parseEvaluationResponse(data);
 }

@@ -6,6 +6,8 @@ import axios from "axios"; //messenger Axios carries the request.
 import BACKEND_URL from "@/lib/config";
 import { useNavigate } from "react-router";
 import { cn } from "@/lib/utils";
+import { saveInterviewToken, tokenHash } from "@/lib/interviewToken";
+import { CONSENT_CHECKBOX_LABEL, CONSENT_POINTS, consentPayload } from "@/lib/consentNotice";
 import {
   ArrowRight,
   BarChart3,
@@ -73,12 +75,14 @@ const GRAIN_BG =
 export function Form() {
   const [github, setGithub] = useState("");
   const [loading, setLoading] = useState(false);
+  const [consented, setConsented] = useState(false);
   const [analysisStep, setAnalysisStep] = useState(0);
   // True once the pre-interview request has actually resolved.
   const [requestDone, setRequestDone] = useState(false);
   // True once the full step sequence — including the final checkmark — has played out.
   const [sequenceFinished, setSequenceFinished] = useState(false);
   const interviewIdRef = useRef<string | null>(null);
+  const interviewTokenRef = useRef<string | null>(null);
   const navigate = useNavigate();
 
   // Advances the cosmetic steps on a timer, but never runs ahead of the last
@@ -110,7 +114,9 @@ export function Form() {
   useEffect(() => {
     if (!sequenceFinished) return;
     const id = setTimeout(() => {
-      if (interviewIdRef.current) navigate(`/interview/${interviewIdRef.current}`);
+      if (interviewIdRef.current) {
+        navigate({ pathname: `/interview/${interviewIdRef.current}`, hash: tokenHash(interviewTokenRef.current) });
+      }
     }, ANALYSIS_FINAL_PAUSE);
     return () => clearTimeout(id);
   }, [sequenceFinished, navigate]);
@@ -125,14 +131,21 @@ export function Form() {
       toast.error("Please enter a valid GitHub profile URL, e.g. https://github.com/username");
       return;
     }
+    if (!consented) {
+      toast.error("Please read the notice and tick the consent box to continue");
+      return;
+    }
     setLoading(true);
     try {
       //"Axios will take the LinkedIn and GitHub URL
       //  and post it to the backend."
       const response = await axios.post(`${BACKEND_URL}/api/v1/pre-interview`, {
         github: trimmedGithub,
+        consent: consentPayload(),
       });
       interviewIdRef.current = response.data.id;
+      interviewTokenRef.current = response.data.token;
+      saveInterviewToken(response.data.id, response.data.token);
       setRequestDone(true);
     } catch (err) {
       setLoading(false);
@@ -197,8 +210,31 @@ export function Form() {
                 />
               </div>
 
+              <div className="mt-5 rounded-xl border border-stone-200 bg-stone-50/60 p-4 text-left">
+                <p className="text-xs font-medium uppercase tracking-wide text-stone-500">
+                  Before you start
+                </p>
+                <ul className="mt-3 space-y-2.5">
+                  {CONSENT_POINTS.map((point) => (
+                    <li key={point.title} className="text-xs leading-relaxed text-stone-500">
+                      <span className="font-medium text-stone-700">{point.title}. </span>
+                      {point.text}
+                    </li>
+                  ))}
+                </ul>
+                <label className="mt-4 flex cursor-pointer items-start gap-2.5 text-xs leading-relaxed text-stone-700">
+                  <input
+                    type="checkbox"
+                    checked={consented}
+                    onChange={(e) => setConsented(e.target.checked)}
+                    className="mt-0.5 size-4 shrink-0 accent-[#5D5980]"
+                  />
+                  <span>{CONSENT_CHECKBOX_LABEL}</span>
+                </label>
+              </div>
+
               <Button
-                disabled={loading}
+                disabled={loading || !consented}
                 onClick={onSubmit}
                 size="lg"
                 className="mt-5 h-12 w-full gap-2 rounded-xl bg-[#5D5980] text-sm font-medium text-white shadow-sm transition-colors duration-300 hover:bg-[#4E4B6E]"
@@ -209,7 +245,7 @@ export function Form() {
 
               <p className="mt-4 flex items-center justify-center gap-1.5 text-center text-xs text-stone-400">
                 <Lock className="size-3" />
-                We only analyze your public repositories to personalize your interview.
+                We only read your public repositories to personalize your interview.
               </p>
             </>
           ) : (

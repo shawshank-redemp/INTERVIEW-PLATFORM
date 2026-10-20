@@ -5,5 +5,7 @@
 //Each library has a different job.
 import z from "zod";
 export const PreInterviewBody= z.object({
-    github:z.string(),
+    github:z.string().max(300),
+    // Validated by checkConsent (consent.ts), which reports the specific problem.
+    consent:z.unknown().optional(),
 })

@@ -1,7 +1,8 @@
 import BACKEND_URL from "@/lib/config";
 import axios from "axios";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router";
+import { clearInterviewToken, getInterviewToken } from "@/lib/interviewToken";
 import {
     AlertTriangle,
     Bot,
@@ -10,6 +11,7 @@ import {
     Lightbulb,
     Loader2,
     Sparkles,
+    Trash2,
     Target,
     User,
 } from "lucide-react";
@@ -41,7 +43,7 @@ interface ResultData {
     transcript: { type: "Assistant" | "User"; content: string; createdAt: string }[];
     score: number;
     feedback: string | null;
-    status: "Done" | "InProgress" | "Pre" | "Incomplete";
+    status: "Done" | "InProgress" | "Pre" | "Evaluating" | "Incomplete" | "Failed";
 }
 
 const CATEGORY_LABELS: Record<keyof CategoryScores, string> = {
@@ -129,23 +131,87 @@ export function Result() {
         status: "Pre",
     });
 
+    const [unauthorized, setUnauthorized] = useState(false);
+    const [confirmingDelete, setConfirmingDelete] = useState(false);
+    const [deleting, setDeleting] = useState(false);
+    const [deleteError, setDeleteError] = useState<string | null>(null);
+    const [deleted, setDeleted] = useState(false);
+    const deletedRef = useRef(false); // stops polling from reporting the deleted interview as an error
+
     useEffect(() => {
-        const fetchResult = () =>
-            axios.get(`${BACKEND_URL}/api/v1/result/${interviewId}`).then((response) => {
+        const token = getInterviewToken(interviewId);
+        if (!token) {
+            setUnauthorized(true);
+            return;
+        }
+        const auth = { headers: { Authorization: `Bearer ${token}` } };
+        let status: ResultData["status"] = "Pre";
+        let cancelled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+
+        const poll = async () => {
+            try {
+                // Finishing is idempotent: keep asking until the interview has left
+                // Pre/InProgress (the server starts the evaluation), then just read.
+                const response =
+                    status === "Pre" || status === "InProgress"
+                        ? await axios.post(`${BACKEND_URL}/api/v1/interview/${interviewId}/finish`, null, auth)
+                        : await axios.get(`${BACKEND_URL}/api/v1/result/${interviewId}`, auth);
+                if (cancelled) return;
+                status = response.data.status;
                 setResult(response.data);
-                return response.data.status as ResultData["status"];
-            });
+            } catch (err) {
+                const code = axios.isAxiosError(err) ? err.response?.status : undefined;
+                if (code === 401 || code === 403 || code === 404) {
+                    if (!cancelled && !deletedRef.current) setUnauthorized(true);
+                    return "stop" as const;
+                }
+                // transient error: keep polling
+            }
+        };
 
-        fetchResult();
-        const intervalId = setInterval(async () => {
-            const s = await fetchResult();
-            if (s === "Done" || s === "Incomplete") clearInterval(intervalId);
-        }, 5000);
+        const tick = async () => {
+            const outcome = await poll();
+            if (cancelled || deletedRef.current || outcome === "stop") return;
+            if (status === "Done" || status === "Incomplete" || status === "Failed") return;
+            timer = setTimeout(tick, 5000);
+        };
+        tick();
 
-        return () => clearInterval(intervalId);
+        return () => {
+            cancelled = true;
+            clearTimeout(timer);
+        };
     }, [interviewId]);
 
+    async function deleteMyData() {
+        const token = getInterviewToken(interviewId);
+        if (!token || !interviewId) return;
+        setDeleting(true);
+        setDeleteError(null);
+        try {
+            await axios.delete(`${BACKEND_URL}/api/v1/interview/${interviewId}`, {
+                headers: { Authorization: `Bearer ${token}` },
+            });
+            deletedRef.current = true;
+            clearInterviewToken(interviewId);
+            setDeleted(true);
+        } catch (err) {
+            const code = axios.isAxiosError(err) ? err.response?.status : undefined;
+            setDeleteError(
+                code === 429
+                    ? "Too many deletion requests. Please wait a while and try again."
+                    : code === 401
+                      ? "This link is invalid or has expired, so the deletion could not be authorised."
+                      : "We couldn't delete your data right now. Please try again.",
+            );
+        } finally {
+            setDeleting(false);
+        }
+    }
+
     const incomplete = result.status === "Incomplete";
+    const failed = result.status === "Failed";
     const ready = result.status === "Done";
     const structured = ready ? parseStructuredFeedback(result.feedback) : null;
 
@@ -155,6 +221,33 @@ export function Result() {
                   Math.max(...result.transcript.map((m) => new Date(m.createdAt).getTime())),
               ).toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" })
             : null;
+
+    if (deleted) {
+        return (
+            <main className="min-h-screen w-full bg-[#FAF8F5] text-stone-800">
+                <div className="mx-auto w-full max-w-3xl px-6 py-16 sm:py-20">
+                    <div className={cn(CARD, "flex flex-col items-center gap-4 py-20 text-center")}>
+                        <span className="grid size-12 place-items-center rounded-full bg-[#E7F0E9] text-[#5B7B62]">
+                            <Check className="size-5" />
+                        </span>
+                        <div>
+                            <p className="font-serif text-xl text-stone-900">Your data was deleted</p>
+                            <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-stone-500">
+                                Your transcript, score and feedback were removed from our database. Logs kept by OpenAI
+                                and backups of our database follow their own retention periods and aren't affected.
+                            </p>
+                        </div>
+                        <Button
+                            onClick={() => navigate("/")}
+                            className="mt-2 rounded-xl bg-[#5D5980] text-white hover:bg-[#4E4B6E]"
+                        >
+                            Start New Interview
+                        </Button>
+                    </div>
+                </div>
+            </main>
+        );
+    }
 
     return (
         <main className="min-h-screen w-full bg-[#FAF8F5] text-stone-800">
@@ -181,12 +274,40 @@ export function Result() {
                     </Button>
                 </header>
 
-                {!ready && !incomplete && (
+                {!ready && !incomplete && !failed && !unauthorized && (
                     <div className={cn(CARD, "flex flex-col items-center justify-center gap-4 py-24 text-center")}>
                         <Loader2 className="size-6 animate-spin text-stone-300" />
                         <div>
                             <p className="font-medium text-stone-800">Analyzing your interview…</p>
                             <p className="mt-1 text-sm text-stone-400">This usually takes a few seconds.</p>
+                        </div>
+                    </div>
+                )}
+
+                {unauthorized && (
+                    <div className={cn(CARD, "flex flex-col items-center gap-4 py-20 text-center")}>
+                        <span className="grid size-12 place-items-center rounded-full bg-[#FBF3E7] text-[#A97C3D]">
+                            <AlertTriangle className="size-5" />
+                        </span>
+                        <div>
+                            <p className="font-serif text-xl text-stone-900">Link Not Valid</p>
+                            <p className="mx-auto mt-2 max-w-sm text-sm leading-relaxed text-stone-500">
+                                This report link is missing, invalid or has expired. Open the original link you were given.
+                            </p>
+                        </div>
+                    </div>
+                )}
+
+                {failed && (
+                    <div className={cn(CARD, "flex flex-col items-center gap-4 py-20 text-center")}>
+                        <span className="grid size-12 place-items-center rounded-full bg-[#FBF3E7] text-[#A97C3D]">
+                            <AlertTriangle className="size-5" />
+                        </span>
+                        <div>
+                            <p className="font-serif text-xl text-stone-900">Evaluation Unavailable</p>
+                            <p className="mx-auto mt-2 max-w-sm text-sm leading-relaxed text-stone-500">
+                                We couldn't generate your evaluation. Please try again later.
+                            </p>
                         </div>
                     </div>
                 )}
@@ -400,6 +521,56 @@ export function Result() {
                             </div>
                         </section>
                     </div>
+                )}
+
+                {!unauthorized && (
+                    <section className="mt-12 border-t border-stone-200 pt-6 text-center">
+                        {!confirmingDelete ? (
+                            <>
+                                <Button
+                                    variant="outline"
+                                    onClick={() => setConfirmingDelete(true)}
+                                    className="gap-2 rounded-xl border-stone-200 text-stone-600 hover:bg-stone-50"
+                                >
+                                    <Trash2 className="size-4" />
+                                    Delete my data
+                                </Button>
+                                <p className="mt-2 text-xs text-stone-400">
+                                    Permanently remove your transcript, score and feedback from our database.
+                                </p>
+                            </>
+                        ) : (
+                            <div className="mx-auto max-w-md rounded-2xl border border-[#E8C9C4] bg-[#FDF4F2] p-5 text-left">
+                                <p className="text-sm font-medium text-stone-900">Delete your data permanently?</p>
+                                <p className="mt-2 text-xs leading-relaxed text-stone-600">
+                                    This cannot be undone. Your transcript, score and feedback will be removed and you
+                                    won't be able to view this report again. Logs kept by OpenAI and backups of our
+                                    database follow their own retention periods and are not removed by this.
+                                </p>
+                                {deleteError && <p className="mt-3 text-xs text-[#A4473B]">{deleteError}</p>}
+                                <div className="mt-4 flex gap-2">
+                                    <Button
+                                        disabled={deleting}
+                                        onClick={deleteMyData}
+                                        className="rounded-xl bg-[#A4473B] text-white hover:bg-[#8E3C31]"
+                                    >
+                                        {deleting ? "Deleting…" : "Yes, delete permanently"}
+                                    </Button>
+                                    <Button
+                                        variant="outline"
+                                        disabled={deleting}
+                                        onClick={() => {
+                                            setConfirmingDelete(false);
+                                            setDeleteError(null);
+                                        }}
+                                        className="rounded-xl border-stone-200"
+                                    >
+                                        Cancel
+                                    </Button>
+                                </div>
+                            </div>
+                        )}
+                    </section>
                 )}
             </div>
         </main>

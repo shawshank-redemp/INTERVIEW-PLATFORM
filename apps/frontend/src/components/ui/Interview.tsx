@@ -5,6 +5,23 @@ import { useNavigate, useParams } from "react-router";
 import { AlertTriangle, Bot, Loader2, PhoneOff, User } from "lucide-react";
 import { Button } from "./button";
 import { VoiceOrb } from "./VoiceOrb";
+import { getInterviewToken, tokenHash } from "@/lib/interviewToken";
+
+class SessionStartError extends Error {
+    constructor(public status: number) {
+        super(`Session start failed (${status})`);
+    }
+}
+
+function sessionErrorMessage(status: number): string {
+    if (status === 401) return "This interview link is missing, invalid or has expired. Please start a new interview.";
+    if (status === 403) return "Consent for this interview was not recorded, so it can't start. Please start a new interview and accept the notice.";
+    if (status === 404) return "We couldn't find this interview. Please start a new one.";
+    if (status === 409) return "This interview has already ended.";
+    if (status === 429) return "This interview was just started or has been restarted too many times. Please wait a few seconds and try again, or start a new interview.";
+    if (status === 504) return "The interview service timed out. Please try again.";
+    return "We couldn't start the interview. Please try again in a moment.";
+}
 
 type Status = "connecting" | "live" | "ending" | "error";
 
@@ -41,8 +58,6 @@ export function Interview() {
 
     // Resources we need to tear down on exit.
     const pcRef = useRef<RTCPeerConnection | null>(null);
-    const socketRef = useRef<WebSocket | null>(null);
-    const recorderRef = useRef<MediaRecorder | null>(null);
     const userStreamRef = useRef<MediaStream | null>(null);
     const audioCtxRef = useRef<AudioContext | null>(null);
     const rafRef = useRef<number | null>(null);
@@ -54,6 +69,17 @@ export function Interview() {
           try {
             const pc = new RTCPeerConnection();
             pcRef.current = pc;
+
+            // The server hangs up the call if it can't configure the interviewer,
+            // and the connection can drop mid-interview: surface it, don't hang silently.
+            pc.onconnectionstatechange = () => {
+                if (cancelled) return;
+                if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+                    cleanup();
+                    setErrorMessage("The interview connection was lost. Please start again.");
+                    setStatus("error");
+                }
+            };
 
             const audioCtx = new AudioContext();
             audioCtxRef.current = audioCtx;
@@ -78,44 +104,19 @@ export function Interview() {
             userStreamRef.current = ms;
             userMeter = createLevelMeter(audioCtx, ms);
 
-            // Stream the mic to Deepgram for live transcription.
-            // TODO: mint short-lived per-session Deepgram keys server-side instead of
-            // exposing a long-lived key to the client.
-            const socket = new WebSocket("wss://api.deepgram.com/v1/listen", [
-                "token",
-                process.env.BUN_PUBLIC_DEEPGRAM_API_KEY!,
-            ]);
-            socketRef.current = socket;
-
-            socket.onopen = () => {
-                const mediaRecorder = new MediaRecorder(ms, { mimeType: "audio/webm" });
-                recorderRef.current = mediaRecorder;
-                mediaRecorder.start(250);
-                mediaRecorder.addEventListener("dataavailable", (event) => {
-                    if (socket.readyState === WebSocket.OPEN) socket.send(event.data);
-                });
-            };
-
-            socket.onmessage = (message) => {
-                const received = JSON.parse(message.data);
-                const transcript = received.channel?.alternatives[0]?.transcript;
-                if (transcript) {
-                    axios.post(`${BACKEND_URL}/api/v1/session/user/response/${interviewId}`, {
-                        message: transcript,
-                    });
-                }
-            };
-
             pc.addTrack(ms.getTracks()[0]!);
 
             // SDP handshake with the backend.
             const offer = await pc.createOffer();
             await pc.setLocalDescription(offer);
+            const token = getInterviewToken(interviewId);
+            if (!token) throw new SessionStartError(401);
             const sdpResponse = await fetch(`${BACKEND_URL}/api/v1/session/${interviewId}`, {
                 method: "POST",
                 body: offer.sdp,
-                headers: { "Content-Type": "application/sdp" },
+                headers: { "Content-Type": "application/sdp", Authorization: `Bearer ${token}` },
             });
+            if (!sdpResponse.ok) throw new SessionStartError(sdpResponse.status);
             const answer = { type: "answer" as const, sdp: await sdpResponse.text() };
             await pc.setRemoteDescription(answer);
 
@@ -138,7 +139,9 @@ export function Interview() {
             setErrorMessage(
                 deniedPermission
                     ? "Microphone access was denied. Please allow microphone access in your browser and try again."
-                    : "We couldn't start the interview. Please check your connection and try again.",
+                    : err instanceof SessionStartError
+                      ? sessionErrorMessage(err.status)
+                      : "We couldn't start the interview. Please check your connection and try again.",
             );
             setStatus("error");
           }
@@ -153,8 +156,6 @@ export function Interview() {
 
     function cleanup() {
         if (rafRef.current) cancelAnimationFrame(rafRef.current);
-        recorderRef.current?.state !== "inactive" && recorderRef.current?.stop();
-        socketRef.current?.close();
         userStreamRef.current?.getTracks().forEach((t) => t.stop());
         pcRef.current?.getSenders().forEach((s) => s.track?.stop());
         pcRef.current?.close();
@@ -164,7 +165,7 @@ export function Interview() {
     function endInterview() {
         setStatus("ending");
         cleanup();
-        navigate(`/result/${interviewId}`);
+        navigate({ pathname: `/result/${interviewId}`, hash: tokenHash(getInterviewToken(interviewId)) });
     }
 
     const aiSpeaking = aiLevel > 0.06 && aiLevel >= userLevel;

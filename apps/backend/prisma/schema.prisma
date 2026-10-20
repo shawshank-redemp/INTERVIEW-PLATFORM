@@ -19,6 +19,20 @@ model Interview {
   score             Int       @default(0)
   conversations     Message[]
   feedback          String?
+  // Evaluation lease (see evaluation.ts): when the current Gemini attempt was
+  // claimed, and how many attempts have been claimed so far.
+  evaluationStartedAt DateTime?
+  evaluationAttempts  Int      @default(0)
+  // OpenAI session guard (see session.ts): sessions started and when the last began.
+  sessionCount        Int      @default(0)
+  lastSessionAt       DateTime?
+  // Retention (retention.ts): interviews are deleted RETENTION_DAYS after this.
+  createdAt           DateTime @default(now())
+  // Consent (consent.ts): when and to which notice version the candidate agreed.
+  consentedAt         DateTime?
+  consentVersion      String?
+
+  @@index([createdAt])
 }
 
 model Message {
@@ -28,6 +42,10 @@ model Message {
   interviewId     String
   interview       Interview   @relation(fields: [interviewId], references: [id])
   createdAt       DateTime    @default(now())
+  // OpenAI Realtime conversation item id; makes transcript writes idempotent.
+  itemId          String?     @unique
+
+  @@index([interviewId, createdAt])
 }
 
 enum MessageType {
@@ -38,5 +56,7 @@ enum MessageType {
 enum InterviewStatus {
   Pre
   InProgress
+  Evaluating
   Done
+  Failed
 }
