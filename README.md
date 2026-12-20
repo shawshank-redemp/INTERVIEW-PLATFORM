@@ -1,4 +1,71 @@
-# AI Interview Platform
+# Should AI screen technical interviews?
+
+**Decision:** should an AI interviewer's score decide who moves on to a human interview?
+I would not let it decide alone. I would use it to flag clear strong and borderline
+candidates, and have a person review the borderline group. Nobody is rejected by the
+AI alone until agreement with human raters is measured.
+
+## The problem
+
+Early technical rounds take recruiter and engineer time, and candidates often get no
+detailed feedback on how they did. An AI interviewer that asks about a candidate's own
+GitHub projects could give a first-round signal and feedback, but only if its score
+agrees with people.
+
+## Who it is for
+
+- **Candidates** who want to be tested on their own projects and get feedback.
+- **Recruiters** who need a first-round signal, reviewed by a person.
+
+## Options
+
+| Option | What it does | Main risk |
+|---|---|---|
+| **A. AI decides alone** | Low scores are rejected automatically | A strong candidate is rejected by mistake, with no review |
+| **B. AI ranks, a person decides** | The score sorts candidates; a recruiter reviews everyone | Adds a review step without reducing time much |
+| **C. AI flags, a person reviews the middle** | Clear strong and clear weak cases are handled; the borderline group goes to a human | The thresholds need evidence before they are trusted |
+
+**I would ship C, not A.** The worst error is rejecting a strong candidate, and we have
+no measured agreement with humans yet.
+
+## What we have tested
+
+- **Pilot:** 10 people used the interview on their own GitHub repositories.
+- **What they said:** all 10 found it useful, and said the questions tested how well they
+  understood their own projects. 
+- **What we have not measured yet:** whether the AI score agrees with human raters, how many
+  people finish the interview, and a written usefulness rating.
+
+## Risks
+
+- **Candidates with no public repositories** have less for the interview to assess. This
+  is a fairness risk, not just a quality risk.
+- **Wrong scores.** A high or low score could be wrong, so no score should decide alone.
+- **Consent.** The person who enters a GitHub URL may not be its owner. The consent step
+  records their agreement, but the application cannot check ownership.
+- **Stored conversations.** Transcripts are kept for 30 days and can be deleted by the
+  candidate. Deletion does not remove copies held by the AI provider or in backups (see
+  the data section below).
+
+## Metrics I would track
+
+- Interview completion rate.
+- Agreement between the AI score and a human rater on the same transcript.
+- Share of candidates in the human-review group.
+- Written usefulness rating from candidates, 1 to 5.
+- Deletion requests, and whether purges run on schedule.
+
+## Next steps
+
+1. Send the 10 pilot users a short written follow-up to get their feedback in writing.
+2. Run a human-agreement test: 5 to 8 completed interviews, each scored by two people.
+3. Use the results to set the thresholds for the review group.
+4. Only then decide whether the score can do more than flag.
+
+---
+
+# Technical details
+
 
 ## Overview
 

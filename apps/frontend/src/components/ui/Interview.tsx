@@ -69,20 +69,20 @@ export function Interview() {
           try {
             const pc = new RTCPeerConnection();
             pcRef.current = pc;
-
+            // stores connection object in react reference sop other functions can us ei t
             // The server hangs up the call if it can't configure the interviewer,
             // and the connection can drop mid-interview: surface it, don't hang silently.
             pc.onconnectionstatechange = () => {
                 if (cancelled) return;
                 if (pc.connectionState === "failed" || pc.connectionState === "closed") {
-                    cleanup();
+                    cleanup();//eleases the connection and related resources.
                     setErrorMessage("The interview connection was lost. Please start again.");
                     setStatus("error");
                 }
             };
 
-            const audioCtx = new AudioContext();
-            audioCtxRef.current = audioCtx;
+            const audioCtx = new AudioContext();//It gives your application tools to analyze or process audio.
+            audioCtxRef.current = audioCtx;//store a reference to it
             let aiMeter: (() => number) | null = null;
             let userMeter: (() => number) | null = null;
 
@@ -93,9 +93,10 @@ export function Interview() {
                 const stream = e.streams[0]!;
                 audioEl.srcObject = stream;
                 aiMeter = createLevelMeter(audioCtx, stream);
-            };
+            };// when OpenAI's voice arrives, play it out loud and also 
+            //measure its volume so the interface can animate.
 
-            // Capture the user's microphone.
+            // Capture the user's microphone.asks for permission
             const ms = await navigator.mediaDevices.getUserMedia({ audio: true });
             if (cancelled) {
                 ms.getTracks().forEach((t) => t.stop());
